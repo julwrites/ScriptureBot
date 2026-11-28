@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"google.golang.org/api/option"
 )
 
+const bundleSecretName = "SCRIPTUREBOT_SECRETS"
+
 // SecretsData holds all the secrets for the application.
 type SecretsData struct {
 	TELEGRAM_ID       string
@@ -22,7 +25,9 @@ type SecretsData struct {
 }
 
 var (
-	cache sync.Map
+	cache        sync.Map
+	bundleMu     sync.Mutex
+	bundleLoaded bool
 )
 
 func init() {
@@ -36,6 +41,9 @@ func ResetCache() {
 		cache.Delete(key)
 		return true
 	})
+	bundleMu.Lock()
+	bundleLoaded = false
+	bundleMu.Unlock()
 }
 
 // LoadAndLog loads environment variables from a .env file (if present) and logs
@@ -97,9 +105,45 @@ func LoadSecrets() (SecretsData, error) {
 }
 
 
+// loadBundleOnce loads an optional bundled JSON secret (SCRIPTUREBOT_SECRETS)
+// from environment or Google Secret Manager and populates the cache.
+// Consolidating secrets into one JSON secret reduces Secret Manager version costs.
+func loadBundleOnce(projectID string) {
+	bundleMu.Lock()
+	defer bundleMu.Unlock()
+	if bundleLoaded {
+		return
+	}
+	bundleLoaded = true
+
+	raw, ok := os.LookupEnv(bundleSecretName)
+	if (!ok || raw == "") && projectID != "" {
+		val, err := getFromSecretManager(projectID, bundleSecretName)
+		if err != nil {
+			return
+		}
+		raw = val
+	}
+	if raw == "" {
+		return
+	}
+
+	var bundled map[string]string
+	if err := json.Unmarshal([]byte(raw), &bundled); err != nil {
+		log.Printf("Warning: failed to parse %s JSON bundle: %v", bundleSecretName, err)
+		return
+	}
+	for k, v := range bundled {
+		if v != "" {
+			cache.Store(k, v)
+		}
+	}
+	log.Printf("Loaded %d secrets from %s bundle", len(bundled), bundleSecretName)
+}
+
 // Get retrieves a secret.
-// It prioritizes environment variables. If not found, and GCLOUD_PROJECT_ID is set,
-// it fetches from Google Secret Manager.
+// It prioritizes environment variables, then a bundled JSON secret (SCRIPTUREBOT_SECRETS),
+// and finally individual secrets in Google Secret Manager.
 // It caches the result to prevent repeated calls to Secret Manager.
 func Get(secretName string) (string, error) {
 	// Check cache first
@@ -115,10 +159,16 @@ func Get(secretName string) (string, error) {
 		return value, nil
 	}
 
-
 	projectID, isCloudRun := os.LookupEnv("GCLOUD_PROJECT_ID")
+
+	// Try bundled JSON secret (env or Secret Manager) to minimize Secret Manager costs.
+	loadBundleOnce(projectID)
+	if val, ok := cache.Load(secretName); ok {
+		return val.(string), nil
+	}
+
 	if isCloudRun && projectID != "" {
-		// Cloud environment: Use Secret Manager if not found in environment.
+		// Cloud environment: fall back to individual secret in Secret Manager.
 		secretValue, err := getFromSecretManager(projectID, secretName)
 		if err != nil {
 			return "", fmt.Errorf("failed to get secret '%s' from Secret Manager: %v", secretName, err)

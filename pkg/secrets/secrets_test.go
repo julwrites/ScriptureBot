@@ -129,3 +129,19 @@ func TestLoadSecrets(t *testing.T) {
 		t.Errorf("Expected PROJECT_ID 'test_project_id', got '%s'", secrets.PROJECT_ID)
 	}
 }
+
+func TestGetSecretFromBundle(t *testing.T) {
+	ResetCache()
+	t.Cleanup(ResetCache)
+
+	t.Setenv("SCRIPTUREBOT_SECRETS", `{"BUNDLED_KEY":"bundled_val","TELEGRAM_ID":"bundle_tg"}`)
+	os.Unsetenv("BUNDLED_KEY")
+
+	val, err := Get("BUNDLED_KEY")
+	if err != nil {
+		t.Fatalf("Get() from bundle returned error: %v", err)
+	}
+	if val != "bundled_val" {
+		t.Errorf("Expected 'bundled_val', got '%s'", val)
+	}
+}
